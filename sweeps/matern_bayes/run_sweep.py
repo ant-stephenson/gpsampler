@@ -63,6 +63,10 @@ from gpsampler.samplers import (
     _iw_rff_draw_frequencies,
     _stratified_rff_draw_frequencies,
 )
+from gpsampler.samplers.stratified_rff import (
+    _stratified_rff_setup,
+    _stratified_rff_draw_from_setup,
+)
 from gpsampler.samplers.lrff import (
     compute_sir_pool,
     resample_from_pool,
@@ -291,6 +295,17 @@ def _sweep_config(
         )
 
     # ------------------------------------------------------------------
+    # Stratified RFF setup — built ONCE per config.
+    # ------------------------------------------------------------------
+    _stratified_cache: Optional[dict] = None
+    if method == "stratified_rff":
+        _stratified_cache = _stratified_rff_setup(
+            x, ell, noise_var,
+            kernel_type=kind, nu=nu_eff,
+            seed=seed + 777_777_777,
+        )
+
+    # ------------------------------------------------------------------
     # IW-RFF config
     # ------------------------------------------------------------------
     _iw_eta = 0.9           # eta = 1 - rho;  rho=0.1 → 90% from p
@@ -350,10 +365,11 @@ def _sweep_config(
                 )
 
             elif method == "stratified_rff":
-                # Stratified truncated-Taylor RFF from samplers.py
-                omega, a = _stratified_rff_draw_frequencies(
-                    x, ell, noise_var, trial_rng, fid // 2,
-                    kernel_type=kind, nu=nu_eff,
+                # Stratified truncated-Taylor RFF — setup cached above
+                assert _stratified_cache is not None
+                omega, a = _stratified_rff_draw_from_setup(
+                    _stratified_cache, trial_rng, fid // 2,
+                    l=ell, nu=nu_eff,
                 )
                 Khat_xi = accumulate_khat(
                     x, omega, a, sigma, noise_var,

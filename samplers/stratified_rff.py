@@ -338,38 +338,36 @@ def _rejection_sample_vectorised(
 # Main stratified RFF pipeline
 # ---------------------------------------------------------------------------
 
-def _stratified_rff_draw_frequencies(
+def _stratified_rff_setup(
     x: np.ndarray,
     l: float,
     noise_var: float,
-    rng: np.random.Generator,
-    m: int,
     eps: float = 0.4,
     box_scale: float = 3.0,
-    eta: float = None,
     rank_cap: int = 5000,
     kernel_type: str = "rbf",
     nu: float = 1.5,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Draw m frequencies and compute per-frequency stratified Taylor RFF amplitudes.
+    seed: int = 0,
+) -> dict:
+    """Config-level setup for stratified Taylor RFF.
 
-    Supports SE (rbf) and Matérn kernels.  Returns (omega, a) where omega is
-    (m, d) and a is (m,).  The amplitudes encode sqrt(2 * ratio / D) with
-    D = 2*m, so that K_acc = sum_j a_j^2 (cos cos^T + sin sin^T) satisfies
-    E[K_acc] = K (unit output scale).
+    Builds all objects that depend only on (x, l, noise_var, kernel_type, nu)
+    and not on the trial RNG or the number of frequencies m.  Call once per
+    (method, n, nu, ell) config and reuse across fidelity points and trials.
+
+    Returns a cache dict consumed by ``_stratified_rff_draw_from_setup``.
     """
     from scipy.stats import norm as _norm
 
     is_se = kernel_type in ("rbf", "se")
     kind = "rbf" if is_se else "matern"
 
-    D = 2 * m
     n, d = x.shape
     s2 = noise_var
 
     # ---- Spectral scale and box -----------------------------------------
-    s = 1.0 / l  # spectral scale (SE std; also sets box for Matérn)
-    B = box_scale * s  # frequency box half-width
+    s = 1.0 / l
+    B = box_scale * s
 
     # ---- Taylor order ---------------------------------------------------
     Bx = np.max(np.abs(x))
@@ -414,13 +412,8 @@ def _stratified_rff_draw_frequencies(
         pi_box = _matern_box_prob(l, B, nu, d)
 
     # ---- Tighten M_bound empirically ------------------------------------
-    # The theoretical bound n·(1+ε)²/σ² can be orders of magnitude above
-    # the true leverage maximum, especially for Matérn kernels, making
-    # rejection sampling impractically slow.  We draw a probe batch from
-    # the spectral density (filtered to the box), compute leverage scores,
-    # and use 2× the observed maximum as a tighter bound.
     n_probe = 20_000
-    probe_rng = np.random.default_rng(rng.integers(2**63))
+    probe_rng = np.random.default_rng(seed)
     if is_se:
         from scipy.stats import truncnorm as _tn_probe
         a_tn_p, b_tn_p = -B / s, B / s
@@ -441,6 +434,53 @@ def _stratified_rff_draw_frequencies(
         a_max_obs = float(np.max(a_probe))
         if a_max_obs > 0:
             M_bound = min(M_bound, 2.0 * a_max_obs)
+
+    return {
+        "alphas": alphas,
+        "B_mat": B_mat,
+        "M_bound": M_bound,
+        "pi_box": pi_box,
+        "s": s,
+        "B": B,
+        "is_se": is_se,
+        "kind": kind,
+        "d": d,
+        "n": n,
+    }
+
+
+def _stratified_rff_draw_from_setup(
+    cache: dict,
+    rng: np.random.Generator,
+    m: int,
+    l: float,
+    nu: float,
+    eta: float = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Draw m frequencies using a precomputed setup cache.
+
+    Parameters
+    ----------
+    cache : dict from ``_stratified_rff_setup``
+    rng   : trial-specific RNG
+    m     : number of frequency pairs (D = 2m)
+    l, nu : kernel parameters (forwarded to spectral_sampler)
+    eta   : stratification weight (None → estimated from pilot)
+
+    Returns (omega, a) with omega (m, d) and a (m,).
+    """
+    alphas = cache["alphas"]
+    B_mat = cache["B_mat"]
+    M_bound = cache["M_bound"]
+    pi_box = cache["pi_box"]
+    s = cache["s"]
+    B = cache["B"]
+    is_se = cache["is_se"]
+    kind = cache["kind"]
+    d = cache["d"]
+
+    D = 2 * m
+    kernel_type = "rbf" if is_se else "matern"
 
     # ---- Rejection-sample pilot for eta estimation ------------------------
     n_pilot = min(m, 5000)
@@ -499,6 +539,41 @@ def _stratified_rff_draw_frequencies(
     a_feat = np.sqrt(2.0 * ratio / D)  # (m,)  NO pi_box here
 
     return omega_all, a_feat
+
+
+def _stratified_rff_draw_frequencies(
+    x: np.ndarray,
+    l: float,
+    noise_var: float,
+    rng: np.random.Generator,
+    m: int,
+    eps: float = 0.4,
+    box_scale: float = 3.0,
+    eta: float = None,
+    rank_cap: int = 5000,
+    kernel_type: str = "rbf",
+    nu: float = 1.5,
+    _setup_cache: dict = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Draw m frequencies and compute per-frequency stratified Taylor RFF amplitudes.
+
+    Supports SE (rbf) and Matérn kernels.  Returns (omega, a) where omega is
+    (m, d) and a is (m,).  The amplitudes encode sqrt(2 * ratio / D) with
+    D = 2*m, so that K_acc = sum_j a_j^2 (cos cos^T + sin sin^T) satisfies
+    E[K_acc] = K (unit output scale).
+
+    If ``_setup_cache`` is provided (from ``_stratified_rff_setup``), the
+    expensive config-level setup is skipped.
+    """
+    if _setup_cache is None:
+        _setup_cache = _stratified_rff_setup(
+            x, l, noise_var, eps=eps, box_scale=box_scale,
+            rank_cap=rank_cap, kernel_type=kernel_type, nu=nu,
+            seed=int(rng.integers(2**63)),
+        )
+    return _stratified_rff_draw_from_setup(
+        _setup_cache, rng, m, l, nu, eta=eta,
+    )
 
 
 def _build_stratified_rff_features(

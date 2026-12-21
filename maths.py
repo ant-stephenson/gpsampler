@@ -83,10 +83,7 @@ def k_mat(x1: np.ndarray, x2: np.ndarray, sigma, ls, nu) -> np.ndarray:
         warnings.warn("Large nu; treating as squared exp.")
         return k_se(x1, x2, sigma, ls)
     D = _distance_matrix(x1, x2)
-    return (
-        sigma
-        * 2 ** (1 - nu)
-        / gamma(nu)
-        * (np.sqrt(2 * nu) * D / ls) ** nu
-        * kv(nu, np.sqrt(2 * nu) * D / ls)
-    )
+    # At zero distance the product has limit one, but evaluates as 0 * inf.
+    z = np.where(D == 0, 1.0, np.sqrt(2 * nu) * D / ls)
+    value = 2 ** (1 - nu) / gamma(nu) * z**nu * kv(nu, z)
+    return sigma * np.where(D == 0, 1.0, value)

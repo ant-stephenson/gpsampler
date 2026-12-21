@@ -98,10 +98,9 @@ def kernel_matrix(X, kind="rbf", ell=0.1, nu=1.5):
     if kind == "rbf":
         return np.exp(-(D ** 2) / (2 * ell ** 2))
     if kind == "matern":
-        Dz = np.where(D == 0.0, 1e-12, D)
-        f = np.sqrt(2 * nu) * Dz / ell
+        f = np.where(D == 0.0, 1.0, np.sqrt(2 * nu) * D / ell)
         K = (2 ** (1 - nu) / gamma(nu)) * (f ** nu) * kv(nu, f)
-        np.fill_diagonal(K, 1.0)
+        K[D == 0.0] = 1.0  # Also covers coincident points off the diagonal.
         return K
     raise ValueError(f"unknown kernel {kind!r}")
 

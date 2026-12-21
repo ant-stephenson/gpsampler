@@ -4,32 +4,34 @@ Validation tests
 ----------------
 Test 1 : imhof_sf agrees with Monte-Carlo estimate to ≤ 5σ.
 Test 2 : gaussian_bayes_error TV → 0 as RFF feature count D → ∞.
-Test 3 : Sandwich consistency — TV (1−δ)-quantile ≥ MC TV lower bound − CI.
-Test 4 : certify end-to-end — perfect sampler is certified; bad sampler is not.
+Test 3 : Historical quantile-vs-mean diagnostic for one RFF example.
+Test 4 : certify distinguishes confirmation, failure, and insufficient evidence.
 
 Guard tests
 -----------
 G1  compute-don't-estimate    : p* inside certify is Imhof-exact, not MC.
 G2  realised-analytic-cov     : certify raises ValueError for NaN covariance.
 G3  gaussianity-precondition  : certify raises NonGaussianSamplerError when is_gaussian=False.
-G4  high-probability-framing  : certified flag based on quantile, not mean TV.
-G5  clopper-pearson-intervals : cp_lo / cp_hi present and form a valid interval.
+G4  high-probability-framing  : each independent setup must meet the TV threshold.
+G5  clopper-pearson-intervals : use a one-sided limit to decide certification.
 G6  sandwich-falsifier        : g6_ok is True in the report for a well-behaved sampler.
 G7  adversarial-corroboration : g7_accuracy ≈ 0.5 for a perfect sampler.
 """
 
 import numpy as np
 import pytest
-from scipy import stats
+from scipy import integrate, stats
 
 from gpsampler.bayes_validation import (
     NonGaussianSamplerError,
+    TVIntegrationError,
     _clopper_pearson,
     certify,
     gaussian_bayes_error,
     imhof_sf,
     realised_cov_ciq,
     realised_cov_rff,
+    summarise_tv,
 )
 from gpsampler.maths import k_se
 
@@ -128,6 +130,32 @@ class TestImhof:
         expected = float(stats.chi2.sf(x / c, df=n))
         assert abs(p - expected) < 1e-7
 
+    @pytest.mark.parametrize("c", [1e8, -1e8, 1e-100])
+    def test_signed_equal_coefficients(self, c):
+        p, err = imhof_sf([c] * 10, c * 6)
+        expected = stats.chi2.sf(6, 10) if c > 0 else stats.chi2.cdf(6, 10)
+        assert p == pytest.approx(expected, abs=1e-12)
+        assert err == 0
+
+    @pytest.mark.parametrize("x", [0.0, 1e-8, 1.5])
+    def test_mixed_rank_two_at_different_scales(self, x):
+        # Independent polar-coordinate calculation. Conditional on the angle,
+        # the squared radius of two Gaussian coordinates is exponential.
+        a, b = 1.75, 0.45
+        upper = np.arctan(np.sqrt(a / b))
+        integral, _ = integrate.quad(
+            lambda t: np.exp(-x / (2 * (a * np.cos(t)**2 - b * np.sin(t)**2))),
+            0, upper, epsabs=1e-12, epsrel=1e-12,
+            points=[upper - x] if 0 < x < upper else None,
+        )
+        expected = 2 * integral / np.pi
+        for scale in (1e-100, 1., 1e100):
+            p, err = imhof_sf([a * scale, -b * scale], x * scale)
+            assert p == pytest.approx(expected, abs=1e-9)
+            assert err <= 1e-9
+            p_reverse, _ = imhof_sf([-a * scale, b * scale], -x * scale)
+            assert p_reverse == pytest.approx(1 - p, abs=1e-9)
+
     def test_all_zero_coeffs_above_zero(self):
         """Q = 0 a.s. → Pr(Q > x) = 0 for x > 0."""
         p, err = imhof_sf([], 1.0)
@@ -159,6 +187,33 @@ class TestImhof:
 # ---------------------------------------------------------------------------
 
 class TestGaussianBayesError:
+
+    @pytest.mark.parametrize("ratio", [1e-4, 1e4, 1 + 1e-6, 0.8])
+    def test_proportional_covariances(self, ratio):
+        n = 64
+        target = np.eye(n)
+        t = n * ratio * np.log(ratio) / (ratio - 1)
+        exact = abs(stats.chi2.cdf(t / ratio, n) - stats.chi2.cdf(t, n))
+        report = gaussian_bayes_error(target, ratio * target)
+        assert report["tv"] == pytest.approx(exact, abs=1e-10)
+        assert report["tv_err"] == 2 * report["p_star_err"]
+
+    def test_reciprocal_eigenvalues(self):
+        # Equal determinant makes the optimal likelihood-ratio test angular.
+        A = np.eye(2)
+        B = np.diag([4., 0.25])
+        expected = 2 * (np.arctan(2) - np.arctan(0.5)) / np.pi
+        for P, Q in ((A, B), (B, A)):
+            report = gaussian_bayes_error(P, Q)
+            assert report["tv"] == pytest.approx(expected, abs=1e-9)
+
+    def test_singular_covariance_and_indefinite_input(self):
+        target = np.eye(3)
+        report = gaussian_bayes_error(target, np.diag([1., 0., 0.25]))
+        assert report["tv"] == 1 and report["p_star"] == 0
+        assert report["tv_err"] == 0
+        with pytest.raises(ValueError, match="positive semidefinite"):
+            gaussian_bayes_error(target, np.diag([1., -0.01, 0.25]))
 
     def test_identical_distributions_tv_zero(self, small_K_xi):
         """TV = 0, p* = ½ when K̂_ξ = K_ξ exactly."""
@@ -405,12 +460,59 @@ class TestCertify:
         """Test 4a: draws from the true GP (K̂ = K) must be certified."""
         K_xi, rng = env
         sampler = _chol_sampler(K_xi, rng)
-        report = certify(sampler, {}, K_xi, R=30, eps=0.01, delta=0.05)
+        report = certify(sampler, {}, K_xi, R=59, eps=0.01, delta=0.05)
+        assert report["cp_lower"] == pytest.approx(0.05**(1/59))
+        assert report["status"] == "certified"
         assert report["certified"], (
             f"Perfect sampler not certified: TV_quantile={report['tv_quantile']:.2e}"
         )
         assert report["tv_quantile"] < 1e-4
         assert report["g6_ok"]
+
+    def test_insufficient_evidence_and_separate_alpha(self, env):
+        K_xi, rng = env
+        sampler = _chol_sampler(K_xi, rng)
+        report = certify(sampler, {}, K_xi, R=50, eps=0.01, delta=0.05)
+        assert report["pass_rate"] == 1
+        assert report["status"] == "insufficient_evidence"
+        assert not report["certified"]
+        weaker = certify(sampler, {}, K_xi, R=50, eps=0.01, delta=0.05, alpha=0.1)
+        assert weaker["certified"]
+
+    def test_threshold_is_tv_not_classification_advantage(self):
+        # TV(I_2, 2 I_2) = 1/4. A threshold of 2*eps would pass these trials.
+        target = np.eye(2)
+        sampler = _chol_sampler(2 * target, np.random.default_rng(SEED))
+        report = certify(sampler, {}, target, R=60, eps=0.2, delta=0.05)
+        assert report["pass_count"] == 0 and report["fail_count"] == 60
+        assert report["status"] == "failed"
+        assert not report["certified"]
+
+    def test_quantile_interpolation_does_not_decide_success(self):
+        report = summarise_tv([0.] * 18 + [0.97], np.zeros(19), eps=.1, delta=.05)
+        assert report["tv_quantile"] < .1
+        assert report["pass_rate"] < .95
+        assert not report["certified"]
+
+    def test_unresolved_trials_preserve_denominator(self):
+        report = summarise_tv([0.] * 99 + [.1], [0.] * 99 + [1e-7],
+                              eps=.1, delta=.05)
+        assert report["status"] == "unresolved"
+        assert report["unresolved_count"] == 1
+        assert report["pass_rate"] == .99
+        assert report["cp_upper"] == 1
+        assert not report["certified"]
+
+    def test_failed_inversion_is_unresolved(self, monkeypatch):
+        monkeypatch.setattr(integrate, "quad", lambda *a, **k: (0., 0., {}, "failed"))
+        target, model = np.eye(2), np.diag([0.25, 4.])
+        with pytest.raises(TVIntegrationError, match="failed"):
+            gaussian_bayes_error(target, model)
+        sampler = _chol_sampler(model, np.random.default_rng(SEED))
+        report = certify(sampler, {}, target, R=1, eps=.9, delta=.05)
+        assert report["status"] == "unresolved"
+        assert np.isnan(report["tvs"]).all()
+        assert not report["certified"]
 
     def test_bad_sampler_not_certified(self, env):
         """Test 4b: draws from 5×K_xi must not be certified at eps=0.01."""

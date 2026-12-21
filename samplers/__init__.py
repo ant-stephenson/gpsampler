@@ -37,6 +37,9 @@ from .rff import (
     _sample_se_rff_from_x,
 )
 
+# -- Direct Fourier proposals -----------------------------------------------
+from .direct import DirectProposal, sample_direct_from_x
+
 # -- Importance-weighted RFF ------------------------------------------------
 from .iw_rff import (
     sample_iw_rff_from_x,

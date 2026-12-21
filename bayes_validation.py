@@ -3,10 +3,11 @@
 Public API
 ----------
 imhof_sf             : survival function of a weighted chi-squared sum (Imhof 1961)
-gaussian_bayes_error : exact Bayes error between two zero-mean Gaussians
+gaussian_bayes_error : numerical Bayes error between two zero-mean Gaussians
 realised_cov_rff     : analytic realised covariance for RFF samplers
 realised_cov_ciq     : analytic realised covariance for CIQ samplers
-certify              : (1 - δ) high-probability TV certification with guards G1–G7
+summarise_tv         : conditional TV successes and confidence limits for one design
+certify              : test a fixed feature budget using independent random setups
 
 Guards
 ------
@@ -15,7 +16,7 @@ G2  realised-analytic-cov     : use K̂_ξ built from realised features, not sam
 G3  gaussianity-precondition  : non-Gaussian samplers (e.g. Lanczos) cannot be certified
 G4  high-probability-framing  : report (1 − δ) upper quantile of TV, not mean
 G5  clopper-pearson-intervals : certify only when conservative CP lower bound implies pass
-G6  sandwich-falsifier        : TV certificate must be ≥ any MC lower bound − CI
+G6  historical diagnostic     : compare TV quantile with the estimated mean minus two SEs
 G7  adversarial-corroboration : separate classifier two-sample test (not part of cert path)
 """
 
@@ -32,76 +33,100 @@ from scipy import integrate, linalg, stats
 # Imhof (1961) quadrature — Guard G1 (compute, don't estimate)
 # ---------------------------------------------------------------------------
 
+class TVIntegrationError(ArithmeticError):
+    """The requested numerical precision could not be achieved."""
+
+
+def _check_tol(tol: float, minimum: float = 1e-14) -> None:
+    if not minimum <= tol < 1:
+        raise ValueError(f"tol must be in [{minimum:g}, 1)")
+
+
 def imhof_sf(
     coeffs: npt.ArrayLike,
     x: float,
     *,
     tol: float = 1e-9,
 ) -> Tuple[float, float]:
-    r"""Survival function of a weighted chi-squared sum via Imhof (1961).
+    r"""Survival probability for Σ cⱼ χ²₁,ⱼ with independent variates.
 
-    Computes Pr(Q > x) where Q = Σⱼ cⱼ χ²_{1,j} and the χ²_{1,j} are
-    independent chi-squared variates with one degree of freedom.
-    Coefficients cⱼ may be of any sign.
-
-    Formula (Imhof 1961, eq. 5):
-
-        Pr(Q > x) = ½ + (1/π) ∫₀^∞ sin θ(u) / (u ρ(u)) du
-
-    where   θ(u) = ½ Σⱼ arctan(cⱼ u) − ½ x u
-    and     ρ(u) = Πⱼ (1 + cⱼ² u²)^{1/4}.
-
-    Parameters
-    ----------
-    coeffs : array-like
-        Coefficients cⱼ.  Zero entries are silently removed.
-    x : float
-        Threshold value.
-    tol : float
-        Absolute and relative quadrature tolerance.
-
-    Returns
-    -------
-    p : float
-        Estimated Pr(Q > x), clipped to [0, 1].
-    err : float
-        Estimated absolute error from the quadrature routine.
+    The second value estimates absolute numerical error. A failed inversion
+    raises TVIntegrationError. At a point mass use the Imhof midpoint value.
     """
-    # Convert to ndarray immediately so all arithmetic below is well-typed
-    c: np.ndarray = np.asarray(coeffs, dtype=float)
-    c = c[c != 0.0]
+    _check_tol(tol, 5e-15)
+    c = np.asarray(coeffs, dtype=float)
+    if not np.isfinite(x) or not np.isfinite(c).all():
+        raise ValueError("Coefficients and threshold must be finite")
+    c = c[c != 0]
+    if not c.size:
+        return (0.5 if x == 0 else float(x < 0)), 0.0
+    if np.all(c == c[0]):
+        tail = stats.chi2.sf if c[0] > 0 else stats.chi2.cdf
+        return float(tail(float(x) / float(c[0]), c.size)), 0.0
+    if x <= 0 and c.min() > 0:
+        return 1.0, 0.0
+    if x >= 0 and c.max() < 0:
+        return 0.0, 0.0
 
-    # Degenerate case: Q = 0 almost surely
-    if len(c) == 0:
-        if x < 0.0:
-            return 1.0, 0.0
-        elif x > 0.0:
-            return 0.0, 0.0
-        else:
-            # Convention: Imhof formula returns ½ at x = 0 for zero coefficients;
-            # this ensures TV = 0 when K̂_ξ = K_ξ (all λᵢ = 1).
-            return 0.5, 0.0
+    # The integral can be concentrated near zero or far from it. Rescale
+    # both sides of the event before selecting any integration limits.
+    scale = float(np.max(np.abs(c)))
+    c = c / scale
+    x = float(x) / scale
+    # |Q| ≤ χ²_n in this coupling. Markov's inequality at exponent 1/4
+    # bounds either far tail by 2^(n/2) exp(-|x|/4).
+    if abs(x) >= 2 * c.size * np.log(2) - 4 * np.log(tol):
+        return float(x < 0), tol
 
-    def _integrand(u: float) -> float:
-        theta = 0.5 * np.sum(np.arctan(c * u)) - 0.5 * x * u
-        # Use log1p for numerical stability at small u
-        log_rho = 0.25 * np.sum(np.log1p(c ** 2 * u ** 2))
-        if u == 0.0:
-            # L'Hôpital: lim_{u→0} sin(θ)/u = θ'(0) = ½(Σcⱼ − x)
-            return 0.5 * (float(np.sum(c)) - x)
-        return np.sin(theta) / (u * np.exp(log_rho))
+    def polar(u):
+        cu = c * u
+        phase = 0.5 * np.arctan(cu).sum()
+        amplitude = np.exp(-0.25 * np.log1p(cu * cu).sum())
+        return phase, amplitude
 
-    result, abserr = integrate.quad(
-        _integrand,
-        0.0,
-        np.inf,
-        epsabs=tol,
-        epsrel=tol,
-        limit=500,
-    )
+    def kernel(u):
+        phase, amplitude = polar(u)
+        return np.sin(phase - 0.5 * x * u) * amplitude
 
-    p = float(np.clip(0.5 + result / np.pi, 0.0, 1.0))
-    return p, float(abserr / np.pi)
+    error = 0.0
+
+    def quad(f, lo, hi, **kwargs):
+        nonlocal error
+        result = integrate.quad(f, lo, hi, epsabs=tol / 4, epsrel=0,
+                                full_output=True, limit=300, **kwargs)
+        if len(result) > 3 or not np.isfinite(result[:2]).all():
+            message = result[3] if len(result) > 3 else "Non-finite result"
+            raise TVIntegrationError(f"Imhof inversion failed: {message}")
+        error += result[1]
+        return result[0]
+
+    # Imhof integrand sin(phase - x*u/2) * amplitude / u. For u ≥ 1,
+    # log(1+c_j²u²) ≥ c_j² log(1+u²) by concavity. Thus the integral
+    # beyond U is bounded by 2 U^(-C/2)/C, where C = sum(c_j²) ≥ 1.
+    limit = np.exp(2 * np.log(8 / tol) / (c @ c))
+    freq = abs(x) / 2
+    split = limit if freq == 0 else min(limit, max(1.0, 8 / freq))
+    value = quad(lambda u: kernel(u) / u, 0, 1)
+    if split > 1:
+        value += quad(lambda s: kernel(np.exp(s)), 0, np.log(split))
+    if split == limit:
+        error += tol / 4
+    else:
+        # In the oscillatory tail, t = |x|u/2 leaves two smooth amplitudes
+        # for QUADPACK's Fourier integrator, even for very small |x|.
+        def envelope(t, trig):
+            phase, amplitude = polar(t / freq)
+            return trig(phase) * amplitude / t
+
+        for name, trig, sign in (("cos", np.sin, 1), ("sin", np.cos, -np.sign(x))):
+            value += sign * quad(lambda t: envelope(t, trig), split * freq, np.inf,
+                                 weight=name, wvar=1.0)
+
+    p = 0.5 + value / np.pi
+    error /= np.pi
+    if error > tol or not -tol <= p <= 1 + tol:
+        raise TVIntegrationError(f"Imhof estimate outside tolerance: p={p}, error={error}")
+    return float(np.clip(p, 0, 1)), float(error)
 
 
 # ---------------------------------------------------------------------------
@@ -111,73 +136,68 @@ def imhof_sf(
 def gaussian_bayes_error(
     K_xi: np.ndarray,
     Khat_xi: np.ndarray,
+    *,
+    tol: float = 1e-9,
 ) -> Dict[str, Any]:
-    r"""Exact Bayes error between N(0, K_ξ) and N(0, K̂_ξ).
+    r"""Bayes error between two centred Gaussians with equal prior weights.
 
-    Computes the minimum misclassification probability p* and total variation
-    TV = 1 − 2 p* for the optimal likelihood-ratio test that distinguishes the
-    two zero-mean Gaussian distributions.
-
-    Derivation
-    ----------
-    Let λᵢ be the generalised eigenvalues of the pencil (K̂_ξ, K_ξ),
-    computed via the symmetric form A = L⁻¹ K̂_ξ L⁻ᵀ where K_ξ = L Lᵀ.
-    Define aᵢ = ½(1 − 1/λᵢ) and b = ½ Σᵢ log λᵢ.  Then:
-
-        p* = ½ [Pr(Σ aᵢ χ²_{1,i} > b) + Pr(Σ λᵢ aᵢ χ²_{1,i} ≤ b)]
-
-    where the first Pr is taken under p₁ = N(0, K_ξ) and the second under
-    p₂ = N(0, K̂_ξ).  Both are computed via ``imhof_sf`` (Guard G1).
-
-    Parameters
-    ----------
-    K_xi : (n, n) ndarray
-        True observation covariance K_ξ (must be strictly positive definite).
-    Khat_xi : (n, n) ndarray
-        Realised observation covariance K̂_ξ (must be positive semi-definite).
-
-    Returns
-    -------
-    dict with keys
-        p_star     : float — Bayes error ∈ [0, ½]
-        tv         : float — total variation TV ∈ [0, 1]
-        p_star_err : float — quadrature error bound on p_star
-        lambdas    : (n,) ndarray — generalised eigenvalues λᵢ (sorted ascending)
+    K_xi must be positive definite and Khat_xi positive semidefinite.
+    Returns p_star, tv = 1 - 2*p_star, generalised eigenvalues (lambdas),
+    and p_star_err and tv_err. Errors estimate numerical inversion uncertainty
+    only. They exclude matrix roundoff and are not rigorous error bounds.
+    TVIntegrationError signals an unresolved inversion.
     """
+    _check_tol(tol)
     K_xi = np.asarray(K_xi, dtype=float)
     Khat_xi = np.asarray(Khat_xi, dtype=float)
+    if (K_xi.ndim != 2 or not K_xi.size or K_xi.shape[0] != K_xi.shape[1]
+            or Khat_xi.shape != K_xi.shape):
+        raise ValueError("Covariances must be nonempty square matrices of equal size")
+    for matrix in (K_xi, Khat_xi):
+        if not np.isfinite(matrix).all() or not np.allclose(
+            matrix, matrix.T, rtol=1e-10, atol=1e-13 * np.max(np.abs(matrix))
+        ):
+            raise ValueError("Expected finite, symmetric covariance matrices")
 
-    # Cholesky: K_ξ = L Lᵀ
     L = linalg.cholesky(K_xi, lower=True)
 
-    # Form A = L⁻¹ K̂_ξ L⁻ᵀ (symmetric); eigenvalues of A are the generalised
-    # eigenvalues of (K̂_ξ, K_ξ).
-    Linv_Khat = linalg.solve_triangular(L, Khat_xi, lower=True)         # L⁻¹ K̂_ξ
-    A = linalg.solve_triangular(L, Linv_Khat.T, lower=True).T           # L⁻¹ K̂_ξ L⁻ᵀ
+    def report(tv, error):
+        return {"p_star": (1 - tv) / 2, "tv": tv, "p_star_err": error / 2,
+                "tv_err": error, "lambdas": lambdas}
 
-    lambdas = linalg.eigvalsh(A)           # sorted ascending by eigvalsh
-    lambdas = np.maximum(lambdas, 1e-300)  # guard against log(0) for near-zero eigenvalues
+    if np.array_equal(K_xi, Khat_xi):
+        lambdas = np.ones(len(L))
+        return report(0.0, 0.0)
 
-    a = 0.5 * (1.0 - 1.0 / lambdas)           # Imhof coefficients under p₁
-    b = 0.5 * float(np.sum(np.log(lambdas)))   # log-determinant threshold
+    # Generalised eigenvalues of (Khat_xi, K_xi) after whitening.
+    Y = linalg.solve_triangular(L, Khat_xi, lower=True)
+    A = linalg.solve_triangular(L, Y.T, lower=True)
+    lambdas = linalg.eigvalsh((A + A.T) / 2)
+    roundoff = len(L) * np.finfo(float).eps * np.max(np.abs(lambdas))
+    if lambdas[0] < -roundoff:
+        raise ValueError("Khat_xi must be positive semidefinite")
+    if lambdas[0] <= 0:
+        # A singular Gaussian is supported on a null set of the target.
+        lambdas = lambdas.clip(min=0)
+        return report(1.0, 0.0)
 
-    # Pr(Σ aᵢ χ²_{1,i} > b)  — probability of correct classification under p₁
-    p1, err1 = imhof_sf(a, b)
+    # Gaussian affinity bounds 1-TV from above. Avoid overflowing reciprocal
+    # eigenvalues or trying to resolve exponentially small overlap.
+    logs = np.log(lambdas)
+    affinity = float(np.exp(-0.5 * np.log(np.cosh(logs / 2)).sum()))
+    if affinity <= tol:
+        return report(1.0, affinity)
 
-    # Pr(Σ λᵢ aᵢ χ²_{1,i} > b)  — used for Pr(… ≤ b) under p₂
-    a_tilde = a * lambdas     # = ½(λᵢ − 1)
-    p2, err2 = imhof_sf(a_tilde, b)
-
-    p_star = float(np.clip(0.5 * (p1 + 1.0 - p2), 0.0, 0.5))
-    tv = float(np.clip(1.0 - 2.0 * p_star, 0.0, 1.0))
-    p_star_err = 0.5 * (err1 + err2)
-
-    return {
-        "p_star": p_star,
-        "tv": tv,
-        "p_star_err": p_star_err,
-        "lambdas": lambdas,
-    }
+    # Twice the log likelihood ratio, evaluated under each law. Form the
+    # small difference once so both tails agree as lambdas approach one.
+    diff = lambdas - 1
+    threshold = float(logs.sum())
+    p1, err1 = imhof_sf(diff / lambdas, threshold, tol=tol / 2)
+    p2, err2 = imhof_sf(diff, threshold, tol=tol / 2)
+    tv = p2 - p1
+    if not -tol <= tv <= 1 + tol:
+        raise TVIntegrationError(f"Inconsistent likelihood-ratio probabilities: TV={tv}")
+    return report(float(np.clip(tv, 0, 1)), err1 + err2)
 
 
 # ---------------------------------------------------------------------------
@@ -318,6 +338,120 @@ class NonGaussianSamplerError(ValueError):
 # Certification — Guards G1–G7
 # ---------------------------------------------------------------------------
 
+def _check_target(eps, delta, alpha):
+    if not 0 <= eps <= 1 or not 0 < delta < 1 or not 0 < alpha < 1:
+        raise ValueError("Require eps in [0, 1], delta and alpha in (0, 1)")
+
+
+def summarise_tv(
+    tvs: npt.ArrayLike,
+    tv_errors: npt.ArrayLike,
+    *,
+    eps: float,
+    delta: float,
+    alpha: float = 0.05,
+) -> Dict[str, Any]:
+    """Evaluate a fixed budget on independent feature sets for one design.
+
+    The target is Pr(TV ≤ eps | X) ≥ 1 − delta. The empirical quantile and
+    mean describe the point estimates. Pass/fail decisions use the numerical
+    error estimates. A non-finite result or an interval crossing eps is
+    unresolved and prevents certification. Quadrature errors are estimates,
+    so the confidence statement assumes the numerical decisions are valid.
+
+    cp_lo and cp_hi are a two-sided (1 − alpha) Clopper–Pearson interval.
+    cp_lower and cp_upper are separate one-sided (1 − alpha) limits. To be
+    conservative, unresolved cases count as failures for lower limits and
+    passes for upper limits. Use fresh confirmation trials after tuning.
+    """
+    _check_target(eps, delta, alpha)
+    tvs = np.asarray(tvs, dtype=float)
+    errors = np.asarray(tv_errors, dtype=float)
+    if tvs.ndim != 1 or not tvs.size or tvs.shape != errors.shape:
+        raise ValueError("tvs and tv_errors must be matching nonempty vectors")
+    if np.any((tvs < 0) | (tvs > 1)) or np.any(errors < 0):
+        raise ValueError("TV must lie in [0, 1] and errors must be nonnegative")
+    R = len(tvs)
+    valid = np.isfinite(tvs) & np.isfinite(errors)
+    passed = int(np.sum(valid & (np.minimum(1, tvs + errors) <= eps)))
+    failed = int(np.sum(valid & (tvs - errors > eps)))
+    unresolved = R - passed - failed
+    possible = R - failed
+    lo = _clopper_pearson(passed, R, alpha)[0]
+    hi = _clopper_pearson(possible, R, alpha)[1]
+    lower = (float(stats.beta.ppf(alpha, passed, R - passed + 1))
+             if passed else 0.0)
+    upper = (float(stats.beta.isf(alpha, possible + 1, failed))
+             if failed else 1.0)
+    if unresolved:
+        status = "unresolved"
+    elif lower >= 1 - delta:
+        status = "certified"
+    elif upper < 1 - delta:
+        status = "failed"
+    else:
+        status = "insufficient_evidence"
+
+    return {
+        "status": status,
+        "certified": status == "certified",
+        "pass_count": passed,
+        "fail_count": failed,
+        "unresolved_count": unresolved,
+        "pass_rate": passed / R,
+        "tv_quantile": float(np.quantile(tvs, 1 - delta)),
+        "tv_mean": float(np.mean(tvs)),
+        "cp_lo": lo,
+        "cp_hi": hi,
+        "cp_lower": lower,
+        "cp_upper": upper,
+        "eps": eps,
+        "delta": delta,
+        "alpha": alpha,
+        "R": R,
+    }
+
+
+def conditional_tv_paired(
+    d_i: npt.ArrayLike,
+    n_samples: int,
+    rng: np.random.Generator,
+) -> Dict[str, Any]:
+    r"""Estimate conditional TV via the paired Bernoulli identity.
+
+    For generalised eigenvalues d_i of (Khat+lambdaI, A), define
+        b   = 0.5 * sum(log d_i)
+        S0  = 0.5 * sum((1 - 1/d_i) * Z_i^2)
+        S1  = 0.5 * sum((d_i - 1) * Z_i^2)
+    with iid Z_i ~ N(0,1). TV = Pr(S0 <= b < S1) since S1 >= S0 pointwise
+    when the SAME normals are used.
+
+    Returns tv (estimate), tv_se (standard error), n_samples.
+    """
+    d_i = np.asarray(d_i, dtype=float)
+    if not np.all(d_i > 0) or not np.all(np.isfinite(d_i)):
+        raise ValueError("Eigenvalues d_i must be finite and positive")
+    if n_samples < 1:
+        raise ValueError("n_samples must be positive")
+
+    b = 0.5 * np.sum(np.log(d_i))
+    # Coefficients for the quadratic forms
+    c0 = 0.5 * (1 - 1 / d_i)       # coeffs for S0
+    c1 = 0.5 * (d_i - 1)            # coeffs for S1
+
+    hits = 0
+    for _ in range(n_samples):
+        z2 = rng.standard_normal(len(d_i))**2
+        s0 = float(c0 @ z2)
+        s1 = float(c1 @ z2)
+        if s0 <= b < s1:
+            hits += 1
+
+    tv = hits / n_samples
+    tv_se = np.sqrt(tv * (1 - tv) / n_samples) if n_samples > 1 else 0.0
+    return {"tv": tv, "tv_se": tv_se, "n_samples": n_samples}
+
+
 def certify(
     sampler: Callable[..., Tuple[np.ndarray, np.ndarray]],
     theta: Dict[str, Any],
@@ -326,157 +460,65 @@ def certify(
     R: int,
     eps: float,
     delta: float,
+    alpha: float = 0.05,
+    tol: float = 1e-9,
     is_gaussian: bool = True,
     include_g7: bool = False,
     rng: Optional[np.random.Generator] = None,
 ) -> Dict[str, Any]:
-    r"""(1 − δ) high-probability TV certification for GP prior samplers.
+    """Test Pr(TV ≤ eps | X) ≥ 1 − delta at confidence 1 − alpha.
 
-    Calls ``sampler(**theta)`` R times.  Each call must return ``(y, Khat_xi)``
-    where ``Khat_xi`` is the analytically-computed realised observation covariance
-    (Guard G2; use ``realised_cov_rff`` / ``realised_cov_ciq`` inside the
-    sampler wrapper).  For each realisation the exact Bayes error is computed via
-    ``gaussian_bayes_error`` (Guard G1).  The (1 − δ) upper empirical quantile of
-    TV across the R realisations forms the certificate (Guard G4).
+    Fix the design and budget before calling. Each sampler(**theta) call
+    must redraw an independent setup and return (y, Khat_xi) with the
+    conditional analytic covariance, including noise. Repeated response
+    draws on the same features do not count as independent trials. The
+    Gaussian model must hold after conditioning on the setup. Finite
+    right-hand-side-dependent Krylov iterations generally violate this.
 
-    Guards enforced
-    ---------------
-    G1  compute-don't-estimate : p* computed via Imhof quadrature, never MC.
-    G2  realised-analytic-cov  : raises ValueError if sampler returns NaN cov.
-    G3  gaussianity            : raises NonGaussianSamplerError if is_gaussian=False.
-    G4  high-probability       : TV certificate = quantile(tvs, 1 − δ), not mean.
-    G5  Clopper–Pearson        : pass fraction reported with exact CP interval.
-    G6  sandwich-falsifier     : asserts TV certificate ≥ MC TV lower bound − 1e-9.
-    G7  adversarial            : optional classifier two-sample test (informational).
-
-    Parameters
-    ----------
-    sampler : callable
-        ``(**theta) -> (y, Khat_xi)``.  Called R times.
-    theta : dict
-        Keyword arguments forwarded to sampler on every call.
-    K_xi : (n, n) ndarray
-        True observation covariance.
-    R : int
-        Number of independent realisations.
-    eps : float
-        Certification threshold: declared certified if TV (1−δ)-quantile ≤ 2ε.
-    delta : float
-        Failure probability.
-    is_gaussian : bool
-        True for RFF / CIQ samplers.  Set to False for Lanczos (Guard G3).
-    include_g7 : bool
-        Run the adversarial classifier test.  Requires scikit-learn.
-        Does *not* affect the certified flag.
-    rng : Generator, optional
-        Used for true-sample draws in G7.
-
-    Returns
-    -------
-    report : dict with keys
-        certified    : bool  — True iff TV_quantile ≤ 2ε
-        tv_quantile  : float — (1−δ) empirical quantile of TV realisations (G4)
-        tv_mean      : float — mean TV (informational; G4 uses quantile)
-        tvs          : (R,) ndarray — per-realisation TV values
-        p_stars      : (R,) ndarray — per-realisation p* values
-        cp_lo        : float — Clopper–Pearson lower bound on pass fraction
-        cp_hi        : float — Clopper–Pearson upper bound on pass fraction
-        g6_ok        : bool  — sandwich falsifier satisfied
-        g7_accuracy  : float or None — classifier accuracy from G7 (if run)
-        eps          : float
-        delta        : float
-        R            : int
-
-    Raises
-    ------
-    NonGaussianSamplerError
-        If ``is_gaussian=False`` (Guard G3).
-    ValueError
-        If sampler returns NaN covariance (Guard G2).
+    Returns the fields of summarise_tv plus per-trial tvs, tv_errors and
+    p_stars, with NaNs denoting failed inversions. The legacy g6_ok and
+    optional g7_accuracy diagnostics do not affect certification.
     """
-    # ------------------------------------------------------------------
-    # G3: Gaussianity precondition
-    # ------------------------------------------------------------------
     if not is_gaussian:
         raise NonGaussianSamplerError(
-            "G3: sampler output is non-Gaussian (e.g. Lanczos whose Krylov basis "
-            "depends on the same random vector used to form the sample). "
-            "Total-variation certification from the realised covariance alone is "
-            "therefore invalid; use a dedicated non-Gaussian certificate instead."
+            "G3: covariance-based TV certification requires conditional Gaussianity."
         )
-
+    if not isinstance(R, (int, np.integer)) or R <= 0:
+        raise ValueError("R must be a positive integer")
+    _check_target(eps, delta, alpha)
+    _check_tol(tol)
     K_xi = np.asarray(K_xi, dtype=float)
-    tvs = np.empty(R)
-    p_stars = np.empty(R)
-    samples: list[np.ndarray] = []
-
+    tvs = np.full(R, np.nan)
+    tv_errors = np.full(R, np.nan)
+    p_stars = np.full(R, np.nan)
+    samples = []
     for r in range(R):
         y, Khat_xi = sampler(**theta)
-
-        # ------------------------------------------------------------------
-        # G2: Realised-analytic-covariance check
-        # ------------------------------------------------------------------
+        if include_g7:
+            samples.append(np.asarray(y, dtype=float))
         Khat_xi = np.asarray(Khat_xi, dtype=float)
-        if np.any(np.isnan(Khat_xi)):
+        if not np.isfinite(Khat_xi).all():
             raise ValueError(
-                f"G2 violation on realisation {r}: sampler returned NaN covariance. "
-                "Wrap the sampler so it computes the realised covariance analytically "
-                "(use realised_cov_rff or realised_cov_ciq)."
+                f"G2 violation on realisation {r}: expected a finite analytic covariance."
             )
-
-        # G1: use Imhof quadrature — never approximate by Monte Carlo
-        res = gaussian_bayes_error(K_xi, Khat_xi)
+        try:
+            res = gaussian_bayes_error(K_xi, Khat_xi, tol=tol)
+        except TVIntegrationError:
+            continue  # Keep the unresolved trial in the denominator.
         tvs[r] = res["tv"]
+        tv_errors[r] = res["tv_err"]
         p_stars[r] = res["p_star"]
-        samples.append(np.asarray(y, dtype=float))
 
-    # ------------------------------------------------------------------
-    # G4: High-probability framing — (1−δ) upper quantile, not mean
-    # ------------------------------------------------------------------
-    tv_quantile = float(np.quantile(tvs, 1.0 - delta))
-    tv_mean = float(np.mean(tvs))
+    report = summarise_tv(tvs, tv_errors, eps=eps, delta=delta, alpha=alpha)
 
-    certified = tv_quantile <= 2.0 * eps
-
-    # ------------------------------------------------------------------
-    # G5: Clopper–Pearson interval on pass fraction
-    # ------------------------------------------------------------------
-    pass_count = int(np.sum(tvs <= 2.0 * eps))
-    cp_lo, cp_hi = _clopper_pearson(pass_count, R, delta)
-
-    # ------------------------------------------------------------------
-    # G6: Sandwich falsifier
-    # The TV certificate must not lie below the empirical MC lower bound.
-    # Lower bound: 1 − 2(p̄* + 2 σ̂_p*) where p̄* ± 2σ̂_p* is a 2-σ CI
-    # on the mean p* from the R realisations.
-    # ------------------------------------------------------------------
-    mc_pstar_mean = float(np.mean(p_stars))
-    mc_pstar_sem = float(np.std(p_stars, ddof=1) / np.sqrt(R))
-    # Sandwich MC lower bound on TV (conservative direction: large p* → small TV)
-    mc_tv_lower = float(np.clip(1.0 - 2.0 * (mc_pstar_mean + 2.0 * mc_pstar_sem), 0.0, 1.0))
-    g6_ok = bool(tv_quantile >= mc_tv_lower - 1e-9)
-
-    # ------------------------------------------------------------------
-    # G7: Adversarial corroboration (separate from certification path)
-    # ------------------------------------------------------------------
-    g7_accuracy: Optional[float] = None
+    # Retain the historical comparison as a descriptive diagnostic only.
+    # An upper quantile can legitimately be smaller than the mean.
+    sem = np.std(tvs, ddof=1) / np.sqrt(R) if R > 1 else 0.0
+    g6_ok = bool(report["tv_quantile"] >= report["tv_mean"] - 2 * sem - 1e-9)
+    g7_accuracy = None
     if include_g7:
-        _rng = rng if rng is not None else np.random.default_rng()
-        true_samples = _rng.multivariate_normal(np.zeros(K_xi.shape[0]), K_xi, R)
-        samples_arr = np.array(samples)
-        g7_accuracy = _two_sample_classifier(true_samples, samples_arr, rng=_rng)
-
-    return {
-        "certified": certified,
-        "tv_quantile": tv_quantile,
-        "tv_mean": tv_mean,
-        "tvs": tvs,
-        "p_stars": p_stars,
-        "cp_lo": cp_lo,
-        "cp_hi": cp_hi,
-        "g6_ok": g6_ok,
-        "g7_accuracy": g7_accuracy,
-        "eps": eps,
-        "delta": delta,
-        "R": R,
-    }
+        rng = rng if rng is not None else np.random.default_rng()
+        true_samples = rng.multivariate_normal(np.zeros(K_xi.shape[0]), K_xi, R)
+        g7_accuracy = _two_sample_classifier(true_samples, np.asarray(samples), rng=rng)
+    return dict(report, tvs=tvs, tv_errors=tv_errors, p_stars=p_stars,
+                g6_ok=g6_ok, g7_accuracy=g7_accuracy)

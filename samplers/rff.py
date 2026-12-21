@@ -2,8 +2,10 @@
 
 import numpy as np
 from numba import jit, prange
-from typing import Tuple
+from typing import Optional, Tuple
 from nptyping import NDArray, Shape, Float
+
+from .direct import sample_direct_from_x
 
 from ._utils import (
     rng as _module_rng,
@@ -72,10 +74,10 @@ def generate_rff_data(
          D (int): # RFF
 
      Returns:
-         Tuple[np.ndarray, np.ndarray, np.ndarray]: sampled x values, noise-free
-    sample and noisy GP sample
+         Tuple[np.ndarray, np.ndarray]: sampled x values and noisy GP sample
     """
-    assert D % 2 == 0
+    if D <= 0 or D % 2:
+        raise ValueError("D must be positive and even")
     input_dim = xmean.shape[0]
     assert input_dim == xcov_diag.shape[0]
 
@@ -133,23 +135,13 @@ def sample_rff_from_x(
     Returns:
         Tuple[np.ndarray, np.ndarray]: Approx. GP draw; 1D array of length n and approx cov
     """
+    if D <= 0 or D % 2:
+        raise ValueError("D must be positive and even")
     if kernel_type == "rbf":
         return sample_se_rff_from_x(x, sigma, noise_var, l, rng, D)
     elif kernel_type == "matern" or kernel_type == "exp":
-        kargs = {**kwargs}
-        if "G" in kargs.keys():
-            G = kargs["G"]
-        else:
-            G = int(D**0.4)
-            D = D // G
-        if kernel_type == "matern":
-            nu = kargs["nu"]
-        else:
-            nu = 0.5
-
-        print(f"Using {D} RFFs and {G} Gamma samples")
-
-        return sample_mat_rff_from_x(x, sigma, noise_var, l, rng, D, G, nu)
+        nu = kwargs["nu"] if kernel_type == "matern" else 0.5
+        return sample_mat_rff_from_x(x, sigma, noise_var, l, rng, D, kwargs.get("G"), nu)
     elif kernel_type == "laplacian":
         return sample_lap_rff_from_x(x, sigma, noise_var, l, rng, D)
     else:
@@ -163,25 +155,19 @@ def sample_mat_rff_from_x(
     l: float,
     rng: np.random.Generator,
     D: int,
-    G: int,
+    G: Optional[int],
     nu: float,
 ):
-    n, d = x.shape
-    w = rng.standard_normal((D,))
-    y, C = (
-        np.zeros(
-            n,
-        ),
-        np.nan,
-    )
+    """Ordinary Matérn sampling. G is retained for callers of the old mixture API.
 
-    omega_y = rng.standard_normal((D // 2, d)) * np.sqrt(2) / l
-    omega_u = rng.chisquare(2 * nu, size=(D // 2,))
-    omega = np.sqrt(2 * nu / np.tile(omega_u, (d, 1)).T) * omega_y
-    y, approx_cov = _sample_se_rff_from_x(x, sigma, omega, w)
-    noise = rng.normal(scale=np.sqrt(noise_var), size=(n,))
-    y_noise = y + noise
-    return y_noise, approx_cov
+    Each of the D/2 frequencies has its own Student-t scale, so there is
+    no separate gamma budget and no division of D by G.
+    """
+    if D <= 0 or D % 2:
+        raise ValueError("D must be positive and even")
+    return sample_direct_from_x(
+        x, l, noise_var, nu, "ordinary", D // 2, rng, signal_var=sigma,
+    )
 
 
 def sample_se_rff_from_x(

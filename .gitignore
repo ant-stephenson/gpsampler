@@ -133,3 +133,13 @@ dmypy.json
 #Mac
 *.DS_Store
 generate_data.sh
+
+experiments/*
+sweeps/matern_bayes/output/*
+*.pdf
+*.csv
+DONE
+NUL
+STATUS
+*.sha256
+*.txt

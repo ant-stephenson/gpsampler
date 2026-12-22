@@ -129,6 +129,99 @@ def imhof_sf(
     return float(np.clip(p, 0, 1)), float(error)
 
 
+def imhof_sf_dof(
+    coeffs: npt.ArrayLike,
+    x: float,
+    dof: int = 1,
+    *,
+    tol: float = 1e-9,
+) -> Tuple[float, float]:
+    r"""Survival probability for Σ cⱼ χ²_{k,j} with k = *dof* per mode.
+
+    Generalises :func:`imhof_sf`: each mode j contributes a chi-squared
+    variate with *dof* degrees of freedom.  For ``dof=1`` the result is
+    identical to ``imhof_sf``.  The characteristic function is
+    Π_j (1 − 2i cⱼ t)^{−k/2}.
+    """
+    _check_tol(tol, 5e-15)
+    k = int(dof)
+    if k < 1:
+        raise ValueError("dof must be a positive integer")
+    c = np.asarray(coeffs, dtype=float)
+    if not np.isfinite(x) or not np.isfinite(c).all():
+        raise ValueError("Coefficients and threshold must be finite")
+    c = c[c != 0]
+    n = c.size
+    if not n:
+        return (0.5 if x == 0 else float(x < 0)), 0.0
+    if np.all(c == c[0]):
+        tail = stats.chi2.sf if c[0] > 0 else stats.chi2.cdf
+        return float(tail(float(x) / float(c[0]), k * n)), 0.0
+    if x <= 0 and c.min() > 0:
+        return 1.0, 0.0
+    if x >= 0 and c.max() < 0:
+        return 0.0, 0.0
+
+    scale = float(np.max(np.abs(c)))
+    c = c / scale
+    x = float(x) / scale
+    # Markov at exponent 1/4: Pr(X > x) ≤ 2^{kn/2} exp(-x/4).
+    # Requires |x| ≥ 2kn log(2) − 4 log(tol).
+    if abs(x) >= 2 * k * n * np.log(2) - 4 * np.log(tol):
+        return float(x < 0), tol
+
+    half_k = k / 2.0
+    quarter_k = k / 4.0
+
+    def polar(u):
+        cu = c * u
+        phase = half_k * np.arctan(cu).sum()
+        amplitude = np.exp(-quarter_k * np.log1p(cu * cu).sum())
+        return phase, amplitude
+
+    def kernel(u):
+        phase, amplitude = polar(u)
+        return np.sin(phase - 0.5 * x * u) * amplitude
+
+    error = 0.0
+
+    def quad(f, lo, hi, **kwargs):
+        nonlocal error
+        result = integrate.quad(f, lo, hi, epsabs=tol / 4, epsrel=0,
+                                full_output=True, limit=300, **kwargs)
+        if len(result) > 3 or not np.isfinite(result[:2]).all():
+            message = result[3] if len(result) > 3 else "Non-finite result"
+            raise TVIntegrationError(f"Imhof inversion failed: {message}")
+        error += result[1]
+        return result[0]
+
+    # Tail bound: for u >= 1, log(1+c_j²u²) >= c_j² log(1+u²).
+    # The integral beyond U decays as U^(-kC/2) with C = sum(c_j²).
+    css = float(c @ c)
+    limit = np.exp(2 * np.log(8 / tol) / (k * css))
+    freq = abs(x) / 2
+    split = limit if freq == 0 else min(limit, max(1.0, 8 / freq))
+    value = quad(lambda u: kernel(u) / u, 0, 1)
+    if split > 1:
+        value += quad(lambda s: kernel(np.exp(s)), 0, np.log(split))
+    if split == limit:
+        error += tol / 4
+    else:
+        def envelope(t, trig):
+            phase, amplitude = polar(t / freq)
+            return trig(phase) * amplitude / t
+
+        for name, trig, sign in (("cos", np.sin, 1), ("sin", np.cos, -np.sign(x))):
+            value += sign * quad(lambda t: envelope(t, trig), split * freq, np.inf,
+                                 weight=name, wvar=1.0)
+
+    p = 0.5 + value / np.pi
+    error /= np.pi
+    if error > tol or not -tol <= p <= 1 + tol:
+        raise TVIntegrationError(f"Imhof estimate outside tolerance: p={p}, error={error}")
+    return float(np.clip(p, 0, 1)), float(error)
+
+
 # ---------------------------------------------------------------------------
 # Exact Bayes error between two zero-mean Gaussians
 # ---------------------------------------------------------------------------
@@ -198,6 +291,73 @@ def gaussian_bayes_error(
     if not -tol <= tv <= 1 + tol:
         raise TVIntegrationError(f"Inconsistent likelihood-ratio probabilities: TV={tv}")
     return report(float(np.clip(tv, 0, 1)), err1 + err2)
+
+
+def joint_tv(
+    lambdas: npt.ArrayLike,
+    k: int,
+    *,
+    tol: float = 1e-9,
+) -> Dict[str, Any]:
+    r"""Joint TV for k independent draws sharing one frequency map.
+
+    Given positive generalised eigenvalues d_j of (K̂_Ω + λI, K + λI),
+    compute the total variation between k-fold products of zero-mean
+    Gaussians with these covariance ratios.
+
+    For independent U_j ~ χ²_k define (using the same convention as
+    :func:`gaussian_bayes_error`, which omits the factor ½ from both
+    weights and threshold):
+
+        S = Σ_j (1 − 1/d_j) U_j
+        R = Σ_j (d_j − 1) U_j
+        c = Σ_j log(d_j)
+        T_k = Pr(S ≤ kc) − Pr(R ≤ kc)
+
+    Returns a dict with *tv*, *tv_err*, *k*, *lambdas*, *x_sq* (= Σ(d_j−1)²)
+    and *b* (= ¼ Σ log(1 + (d_j−1)²/(4d_j))).
+    """
+    _check_tol(tol)
+    lambdas = np.asarray(lambdas, dtype=float)
+    if not np.all(lambdas > 0) or not np.all(np.isfinite(lambdas)):
+        raise ValueError("Eigenvalues must be finite and positive")
+    if not isinstance(k, (int, np.integer)) or k < 1:
+        raise ValueError("k must be a positive integer")
+
+    logs = np.log(lambdas)
+    diff = lambdas - 1
+
+    # Diagnostic quantities.
+    x_sq = float(np.sum(diff ** 2))
+    # Affinity exponent: b = ¼ Σ log(1 + (d−1)²/(4d)).
+    # Use log1p for stability when d ≈ 1.
+    b = 0.25 * float(np.sum(np.log1p(diff ** 2 / (4 * lambdas))))
+
+    def _report(tv_val, err_val):
+        return {"tv": tv_val, "tv_err": err_val, "k": int(k),
+                "lambdas": lambdas, "x_sq": x_sq, "b": b}
+
+    # Exact maps: all eigenvalues equal to one.
+    if np.allclose(lambdas, 1.0, rtol=1e-14, atol=1e-14):
+        return _report(0.0, 0.0)
+
+    # Affinity bound: TV ≤ √(1 − exp(−2kb)).  If exp(−kb) ≤ tol the
+    # overlap is negligible and TV is effectively one.
+    if k * b > -np.log(tol):
+        return _report(1.0, float(np.exp(-k * b)))
+
+    threshold = float(logs.sum())
+    c_S = diff / lambdas   # 1 − 1/d_j
+    c_R = diff              # d_j − 1
+
+    p_S, err_S = imhof_sf_dof(c_S, k * threshold, dof=k, tol=tol / 2)
+    p_R, err_R = imhof_sf_dof(c_R, k * threshold, dof=k, tol=tol / 2)
+    tv = p_R - p_S
+    err = err_S + err_R
+    if not -tol <= tv <= 1 + tol:
+        raise TVIntegrationError(
+            f"Inconsistent joint TV: {tv} at k={k}")
+    return _report(float(np.clip(tv, 0, 1)), float(err))
 
 
 # ---------------------------------------------------------------------------

@@ -1,7 +1,8 @@
 from .samplers import construct_kernels, generate_ciq_data, generate_rff_data, sample_ciq_from_x, sample_rff_from_x, sample_chol_from_x, sample_lrff_from_x, sample_lanczos_from_x, NystromPreconditioner, suggest_k, sample_iw_rff_from_x, sample_stratified_rff_from_x
 from .samplers import DirectProposal, sample_direct_from_x
 from .bayes_validation import (
-    imhof_sf, gaussian_bayes_error, conditional_tv_paired,
+    imhof_sf, imhof_sf_dof, gaussian_bayes_error, joint_tv,
+    conditional_tv_paired,
     realised_cov_rff, realised_cov_ciq,
     summarise_tv, certify, NonGaussianSamplerError, TVIntegrationError,
 )
@@ -16,7 +17,8 @@ __all__ = [
     "DirectProposal", "sample_direct_from_x",
     "NystromPreconditioner", "suggest_k",
     # bayes_validation
-    "imhof_sf", "gaussian_bayes_error", "conditional_tv_paired",
+    "imhof_sf", "imhof_sf_dof", "gaussian_bayes_error", "joint_tv",
+    "conditional_tv_paired",
     "realised_cov_rff", "realised_cov_ciq",
     "summarise_tv", "certify", "NonGaussianSamplerError", "TVIntegrationError",
     # certificates
